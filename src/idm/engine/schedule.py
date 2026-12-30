@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from datetime import datetime, time, timedelta
 
-from .settings import Settings
+from .settings import QueueSpec
+from .settings import Settings as _Settings
+
+Settings = _Settings | QueueSpec  # the main queue's window lives in Settings, the others in a QueueSpec
 
 ALL_DAYS = (0, 1, 2, 3, 4, 5, 6)  # Monday .. Sunday, like datetime.weekday()
 

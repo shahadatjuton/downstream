@@ -205,3 +205,45 @@ def test_column_menu_and_layout_persist(window, tmp_path):
     assert header.sectionResizeMode(COL_NAME) == QHeaderView.ResizeMode.Stretch
     window._reset_columns()
     assert not window.table.isColumnHidden(COL_ADDED)
+
+
+@pytest.mark.parametrize(
+    ("raw", "needle"),
+    [
+        ("ClientResponseError: 404, message='Not Found', url='https://x/y'", "not on the server (404)"),
+        ("ClientResponseError: 403, message='Forbidden', url='https://x/y'", "expired"),
+        ("DownloadError: server did not honour Range request (HTTP 416)", "(416)"),
+        ("ClientResponseError: 599, message='', url='https://x'", "problem (599)"),
+        ("TimeoutError: ", "stopped answering"),
+        ("ClientConnectorError: Cannot connect to host x:443 ssl:default [getaddrinfo failed]", "could not be found"),
+        ("ClientConnectorError: Cannot connect to host x:443 ssl:default [Connection refused]", "Could not connect"),
+        ("OSError: [Errno 28] No space left on device", "disk is full"),
+        ("PermissionError: [Errno 13] Permission denied: 'C:/x'", "did not allow"),
+        ("MediaError: video is private", "Video is private"),
+    ],
+)
+def test_friendly_error(raw, needle):
+    from idm.gui.util import friendly_error
+
+    assert needle in friendly_error(raw)
+    assert "Error:" not in friendly_error(raw), "no Python exception names in front of the user"
+
+
+def test_friendly_error_empty():
+    from idm.gui.util import friendly_error
+
+    assert friendly_error(None) == "" and friendly_error("") == ""
+
+
+def test_fmt_when_is_relative():
+    from datetime import datetime
+
+    from idm.gui.util import fmt_when
+
+    now = datetime(2026, 12, 30, 15, 0).timestamp()
+    assert fmt_when(datetime(2026, 12, 30, 13, 46).timestamp(), now) == "Today 13:46"
+    assert fmt_when(datetime(2026, 12, 29, 9, 5).timestamp(), now) == "Yesterday 09:05"
+    assert fmt_when(datetime(2026, 12, 27, 18, 30).timestamp(), now).endswith(" 18:30")  # weekday name
+    assert fmt_when(datetime(2026, 3, 21, 8, 0).timestamp(), now) == "21 Mar"
+    assert fmt_when(datetime(2024, 12, 21, 8, 0).timestamp(), now) == "21 Dec 2024"
+    assert fmt_when(None) == ""

@@ -87,6 +87,9 @@ def run_gui(argv: list[str] | None = None, initial_url: str = "", minimized: boo
     app.setQuitOnLastWindowClosed(False)
     settings = Settings.load()
     theme = apply_theme(app, settings.theme)
+    from . import i18n
+
+    log.info("interface language: %s", i18n.install(app, settings.language))
 
     manager = DownloadManager(settings, enable_ipc=settings.browser_integration)
     manager.record_app_path()

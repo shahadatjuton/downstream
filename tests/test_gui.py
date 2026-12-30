@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 
 from idm.engine import DownloadManager, Settings, Status
 from idm.gui.add_dialog import AddDownloadDialog
-from idm.gui.main_window import CountRole, MainWindow
+from idm.gui.main_window import MainWindow
 from idm.gui.models import COL_STATUS, TaskFilter
 from idm.gui.theme import apply_theme
 
@@ -72,15 +72,12 @@ def wait_until(app: QApplication, cond, timeout: float = 20.0, what: str = "cond
 
 
 def sidebar_counts(win: MainWindow) -> dict[str, int]:
-    return {win.sidebar.item(i).text(): win.sidebar.item(i).data(CountRole) for i in range(win.sidebar.count())}
+    """The three branches of the category tree plus the categories under 'All downloads'."""
+    return win.filter_counts()
 
 
-def select_filter(win: MainWindow, name: str) -> None:
-    for i in range(win.sidebar.count()):
-        if win.sidebar.item(i).text() == name:
-            win.sidebar.setCurrentRow(i)
-            return
-    raise AssertionError(f"no sidebar entry {name}")
+def select_filter(win: MainWindow, name: str, state: str = TaskFilter.ALL) -> None:
+    win.select_filter(name, state)
 
 
 def visible_names(win: MainWindow) -> list[str]:

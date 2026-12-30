@@ -16,7 +16,11 @@ const mediaByTab = new Map(); // tabId -> Map(url -> {url, type, size, filename,
 
 // ---------------------------------------------------------------- settings
 async function getSettings() {
-  const d = await chrome.storage.local.get({ intercept: true, sniff: true, magnets: true, minSizeMB: 1 });
+  const d = await chrome.storage.local.get({
+    intercept: true, sniff: true, magnets: true, minSizeMB: 1,
+    captureTypes: "",   // extensions to catch, e.g. "zip exe mp4"; empty = every download
+    excludeSites: "",   // hosts whose downloads stay in the browser, e.g. "drive.google.com"
+  });
   return d;
 }
 
@@ -80,14 +84,48 @@ function notify(title, message) {
   chrome.notifications.create({ type: "basic", iconUrl: "icons/128.png", title, message });
 }
 
+// ---------------------------------------------------------------- capture rules
+function splitList(text) {
+  return String(text || "").toLowerCase().split(/[\s,;]+/).map((x) => x.replace(/^[*.]+/, "")).filter(Boolean);
+}
+
+function hostOf(url) {
+  try { return new URL(url).hostname.toLowerCase(); } catch (_e) { return ""; }
+}
+
+function extensionOf(item) {
+  const name = (item.filename || "").split(/[\\/]/).pop() || (item.finalUrl || item.url || "").split(/[?#]/)[0].split("/").pop() || "";
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+}
+
+// IDM's "automatically start downloading the following file types" and "don't start downloading
+// from the following sites", decided before the browser's own download is cancelled.
+function captureAllowed(item, settings) {
+  const types = splitList(settings.captureTypes);
+  if (types.length && !types.includes(extensionOf(item))) return false;
+  const blocked = splitList(settings.excludeSites);
+  if (blocked.length) {
+    const hosts = [hostOf(item.finalUrl || item.url), hostOf(item.referrer || "")].filter(Boolean);
+    if (hosts.some((h) => blocked.some((b) => h === b || h.endsWith("." + b)))) return false;
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------- download interception
 const handled = new Set();
+// Alt+click on a link (content.js) leaves the next download that starts within a few seconds to the
+// browser. A time window rather than the URL, because redirects change the address.
+const BYPASS_MS = 5000;
+let bypassUntil = 0;
 
 async function interceptDownload(item) {
     const settings = await getSettings();
     if (!settings.intercept) return;
     if (!/^https?:/i.test(item.url) && !/^https?:/i.test(item.finalUrl || "")) return;
     if (item.byExtensionId) return; // our own fallback or another extension
+    if (Date.now() < bypassUntil) { bypassUntil = 0; return; } // Alt+click: the browser keeps it
+    if (!captureAllowed(item, settings)) return; // not a type / site the user wants caught: the browser keeps it
     if (handled.has(item.id)) return;
     handled.add(item.id);
     const url = item.finalUrl || item.url;
@@ -196,6 +234,8 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({ id: "dl-link", title: "Download link with IDM Clone", contexts: ["link"] });
   chrome.contextMenus.create({ id: "dl-media", title: "Download with IDM Clone", contexts: ["video", "audio", "image"] });
   chrome.contextMenus.create({ id: "dl-page", title: "Download video from this page with IDM Clone", contexts: ["page", "frame"] });
+  chrome.contextMenus.create({ id: "dl-all", title: "Download all links with IDM Clone", contexts: ["page"] });
+  chrome.contextMenus.create({ id: "dl-selection", title: "Download selected links with IDM Clone", contexts: ["selection"] });
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
@@ -207,13 +247,33 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     await addDownload({ url: info.srcUrl, referrer: pageUrl, pageUrl, kind: "file" });
   } else if (info.menuItemId === "dl-page" && pageUrl) {
     await addDownload({ url: pageUrl, referrer: pageUrl, pageUrl, kind: "media" });
+  } else if ((info.menuItemId === "dl-all" || info.menuItemId === "dl-selection") && tab) {
+    // The page itself lists its links (it sees what the logged-in user sees); the app shows them to pick from.
+    const selection = info.menuItemId === "dl-selection";
+    chrome.tabs.sendMessage(tab.id, { type: "collect-links", selection }, { frameId: info.frameId || 0 }, async (resp) => {
+      if (chrome.runtime.lastError || !resp || !resp.links) {
+        notify("IDM Clone", "Could not read the links of this page. Reload the page and try again.");
+        return;
+      }
+      if (!resp.links.length) {
+        notify("IDM Clone", selection ? "No links in the selection." : "No links found on this page.");
+        return;
+      }
+      const sent = await sendToApp({ cmd: "grab", page_url: pageUrl, links: resp.links });
+      if (!sent.ok) notify("IDM Clone", sent.error || "Could not send to IDM Clone");
+    });
   }
 });
 
 // ---------------------------------------------------------------- popup API
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
-    if (msg.type === "list") {
+    const tabUrl = (sender && sender.tab && sender.tab.url) || "";
+    if (msg.type === "overlay-list") {
+      // The panel on a video asks what was seen on its own tab (it cannot know its tab id).
+      const list = sender && sender.tab ? mediaByTab.get(sender.tab.id) : null;
+      sendResponse({ ok: true, items: list ? [...list.values()].sort((a, b) => b.ts - a.ts) : [] });
+    } else if (msg.type === "list") {
       const list = mediaByTab.get(msg.tabId);
       sendResponse({ items: list ? [...list.values()].sort((a, b) => b.ts - a.ts) : [] });
     } else if (msg.type === "download") {
@@ -224,18 +284,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       // From the floating button over a <video>. Direct media file -> file download; otherwise (blob:/MSE
       // players such as YouTube) hand the page to yt-dlp through the app's quality picker.
       const src = msg.src || "";
+      // A frame without an address of its own (about:blank, srcdoc) is analysed through its tab's page.
+      const pageUrl = /^https?:/i.test(msg.pageUrl || "") ? msg.pageUrl : tabUrl;
       let direct = /^https?:/i.test(src);
       try { if (direct && SKIP_HOSTS.test(new URL(src).hostname)) direct = false; } catch (_e) { direct = false; }
       if (direct) {
-        sendResponse(await addDownload({ url: src, referrer: msg.pageUrl, pageUrl: msg.pageUrl, kind: "file" }));
+        sendResponse(await addDownload({ url: src, referrer: pageUrl, pageUrl, kind: "file" }));
+      } else if (!pageUrl) {
+        sendResponse({ ok: false, error: "This page has no address IDM Clone can open" });
       } else {
-        sendResponse(await addDownload({ url: msg.pageUrl, referrer: msg.pageUrl, pageUrl: msg.pageUrl, kind: "media" }));
+        sendResponse(await addDownload({ url: pageUrl, referrer: pageUrl, pageUrl, kind: "media" }));
       }
     } else if (msg.type === "magnet") {
       // A magnet link was clicked on a page (content.js). Torrents go straight to the app.
       const s = await getSettings();
       if (!s.magnets) { sendResponse({ ok: false, error: "disabled" }); return; }
       sendResponse(await addDownload({ url: msg.url, referrer: msg.pageUrl, pageUrl: msg.pageUrl, kind: "torrent" }));
+    } else if (msg.type === "bypass") {
+      bypassUntil = Date.now() + BYPASS_MS;
+      sendResponse({ ok: true });
     } else if (msg.type === "ping") {
       sendResponse(await sendToApp({ cmd: "host-ping" }));
     } else if (msg.type === "show-app") {

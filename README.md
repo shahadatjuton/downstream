@@ -83,11 +83,22 @@ Requires Windows 10 or 11 (64-bit). Nothing else to install; ffmpeg can be added
 inside the app for HD video.
 
 > The builds are not code-signed yet. SmartScreen may show "Windows protected your PC" on
-> first run: click *More info → Run anyway*. If **Smart App Control** is turned on
-> (Windows 11, *Settings → Privacy & security → Windows Security → App & browser control*),
-> it refuses unsigned apps outright with "An Application Control policy has blocked this
-> file"; it cannot be bypassed per app. Until signed builds ship, run from source on such
-> machines (`python -m idm`), which uses the signed Python interpreter.
+> first run: click *More info → Run anyway*.
+
+### PCs with Smart App Control turned on
+
+**Smart App Control** (Windows 11, *Windows Security → App & browser control*) blocks unsigned
+programs Microsoft has no reputation for, so `IDM-Clone-Setup-x.y.z.exe` and `IDM Clone.exe` are
+refused with "An Application Control policy has blocked this file". Install this way instead; the
+app then runs on the official python.org interpreter (signed by the Python Software Foundation)
+with Qt signed by The Qt Company, which Smart App Control allows:
+
+1. Download the source (green *Code → Download ZIP* button, or `git clone`) and unpack it.
+2. Double-click **`Install IDM Clone.cmd`**. It finds Python 3.11+ (or installs Python 3.13 with
+   winget), sets up a private environment in `%LOCALAPPDATA%\Programs\IDM Clone`, and creates the
+   Start menu and desktop shortcuts, the browser connector, magnet/.torrent links and an
+   *Apps & Features* entry with an uninstaller. The first run downloads about 250 MB of packages.
+3. Run it again at any time to update; your settings and download list are kept.
 
 ## Browser setup (once)
 
@@ -137,12 +148,14 @@ produces the same artifacts on every `v*` tag.
 
 ## Video downloads and ffmpeg
 
-YouTube serves video and audio as separate streams, so merging them needs ffmpeg. Without
-it, the app falls back to YouTube's Android client, which still provides a combined 360p
-MP4, and offers audio-only. The add dialog shows an **Install ffmpeg** button, and
-*Settings › Video* has the same one-click download (static build from
-[BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), unpacked into
-`%APPDATA%\idm-clone\ffmpeg`). With ffmpeg, every quality up to 4K is listed.
+YouTube serves video and audio as separate streams, and Facebook's best qualities too, so
+merging them needs ffmpeg. **YouTube videos need ffmpeg**: YouTube no longer hands out combined
+files to any client. Without ffmpeg other sites still offer their ready-made files (Facebook's
+HD and SD, for example) and audio-only. The add dialog shows an **Install ffmpeg** button, and
+*Settings › Video* has the same one-click download: the [gyan.dev](https://www.gyan.dev/ffmpeg/builds/)
+release build, unpacked into `%APPDATA%\idm-clone\ffmpeg`. That build is used so widely that Smart
+App Control allows it; daily builds are blocked. If Windows blocks the ffmpeg you have, the app
+says so, offers single-file qualities, and retries a download that needed merging as a single file.
 
 ## Torrents and MEGA
 

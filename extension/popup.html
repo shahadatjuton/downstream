@@ -46,8 +46,16 @@
 <section>
   <label class="toggle"><input type="checkbox" id="intercept"> Catch browser downloads</label>
   <label class="toggle"><input type="checkbox" id="sniff"> Detect videos on pages</label>
-  <label class="toggle"><input type="checkbox" id="overlay"> Show a Download button over videos</label>
+  <label class="toggle"><input type="checkbox" id="overlay"> Show "Download this video" on video players</label>
   <label class="toggle"><input type="checkbox" id="magnets"> Open magnet links with IDM Clone</label>
+  <details style="margin-top:6px">
+    <summary class="muted" style="cursor:pointer">Capture rules</summary>
+    <div class="muted" style="margin-top:6px">Only catch these file types (empty = all downloads)</div>
+    <input id="captureTypes" type="text" placeholder="zip rar 7z exe msi iso mp4 mkv mp3 pdf" style="width:100%;box-sizing:border-box;margin-top:3px;padding:4px 6px">
+    <div class="muted" style="margin-top:6px">Never catch downloads from these sites</div>
+    <input id="excludeSites" type="text" placeholder="drive.google.com, bank.example.com" style="width:100%;box-sizing:border-box;margin-top:3px;padding:4px 6px">
+    <div class="muted" style="margin-top:6px">Tip: hold <b>Alt</b> while clicking a link to let the browser download it instead.</div>
+  </details>
 </section>
 <footer>
   <button id="open" class="secondary">Open IDM Clone</button>

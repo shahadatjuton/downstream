@@ -107,18 +107,25 @@ def stylesheet(t: Theme) -> str:
         padding: 4px 8px; spacing: 2px;
     }}
     QToolBar::separator {{ background: {_c(t.border)}; width: 1px; margin: 8px 6px; }}
-    QToolButton {{ border: none; border-radius: 6px; padding: 5px 10px; color: {_c(t.text)}; font-size: 9pt; }}
+    QToolButton {{ border: none; border-radius: 6px; padding: 5px 9px 4px 9px; color: {_c(t.text)}; font-size: 9pt; }}
     QToolButton:hover {{ background: {_c(t.hover)}; }}
     QToolButton:pressed, QToolButton:checked {{ background: {_c(t.accent_soft)}; }}
     QToolButton:disabled {{ color: {_c(t.muted)}; }}
 
-    QListWidget#sidebar {{
+    QTreeWidget#sidebar {{
         background: {_c(t.surface)}; border: none; border-right: 1px solid {_c(t.border)};
-        outline: 0; padding: 8px 6px;
+        outline: 0; padding: 2px 6px 8px 2px;
     }}
-    QListWidget#sidebar::item {{ border-radius: 6px; padding: 0px; color: {_c(t.text)}; }}
-    QListWidget#sidebar::item:selected {{ background: {_c(t.accent_soft)}; }}
-    QListWidget#sidebar::item:hover:!selected {{ background: {_c(t.hover)}; }}
+    QTreeWidget#sidebar::item {{ padding: 0px; color: {_c(t.text)}; background: transparent; }}
+    QLabel#sidebarCaption {{
+        color: {_c(t.muted)}; font-size: 8pt; font-weight: 600; padding: 10px 14px 4px 14px;
+        border-right: 1px solid {_c(t.border)};
+    }}
+    QTreeWidget#connections {{
+        background: {_c(t.bg)}; alternate-background-color: {_c(t.alt)}; border: 1px solid {_c(t.border)};
+        border-radius: 6px; outline: 0;
+    }}
+    QTreeWidget#connections::item {{ padding: 2px 6px; }}
     QWidget#sidebarColumn {{ background: {_c(t.surface)}; border-right: 1px solid {_c(t.border)}; }}
     QPushButton#sidebarButton {{
         border: none; border-top: 1px solid {_c(t.border)}; border-radius: 0; background: {_c(t.surface)};
@@ -126,7 +133,8 @@ def stylesheet(t: Theme) -> str:
     }}
     QPushButton#sidebarButton:hover {{ background: {_c(t.hover)}; }}
     QPushButton#detailsButton {{ padding: 4px 10px; font-size: 9pt; }}
-    QLineEdit#search {{ padding: 5px 10px; min-width: 180px; max-width: 260px; border-radius: 14px; }}
+    QLineEdit#search {{ padding: 5px 8px; min-width: 190px; max-width: 280px; border-radius: 14px; }}
+    QLineEdit:read-only {{ color: {_c(t.muted)}; }}
     QComboBox {{
         border: 1px solid {_c(t.border)}; border-radius: 6px; padding: 5px 8px; background: {_c(t.surface)};
     }}
@@ -144,11 +152,11 @@ def stylesheet(t: Theme) -> str:
         background: {_c(t.bg)}; alternate-background-color: {_c(t.alt)}; border: none; outline: 0;
         selection-background-color: {_c(t.accent_soft)}; selection-color: {_c(t.text)};
     }}
-    QTableView::item {{ border: none; padding: 0 8px; }}
-    QTableView::item:selected {{ background: {_c(t.accent_soft)}; color: {_c(t.text)}; }}
+    QTableView::item {{ border: none; padding: 0 6px; }}
+    QTableView::item:selected {{ background: {_c(t.accent_soft)}; }}
     QHeaderView::section {{
         background: {_c(t.bg)}; color: {_c(t.muted)}; border: none;
-        border-bottom: 1px solid {_c(t.border)}; padding: 7px 8px; font-weight: 600; font-size: 9pt;
+        border-bottom: 1px solid {_c(t.border)}; padding: 6px 8px; font-weight: 600; font-size: 9pt;
     }}
     QHeaderView::section:hover {{ background: {_c(t.hover)}; color: {_c(t.text)}; }}
     QHeaderView {{ background: {_c(t.bg)}; }}
@@ -215,10 +223,20 @@ def stylesheet(t: Theme) -> str:
     QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 0; }}
     QScrollBar::handle:horizontal {{ background: {_c(t.track)}; border-radius: 5px; min-width: 30px; }}
     QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+    QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
     """
 
 
 def apply_theme(app: QApplication, mode: str = "auto") -> Theme:
     theme = detect_theme(app, mode)
+    # Selected rows keep their per-cell colours (blue 'Downloading', green 'Complete'); cells without
+    # one use the normal text colour instead of the system's white highlight text.
+    pal = app.palette()
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        pal.setColor(group, QPalette.ColorRole.HighlightedText, theme.text)
+    app.setPalette(pal)
     app.setStyleSheet(stylesheet(theme))
+    from .winchrome import follow_theme
+
+    follow_theme(app, theme.dark)  # title bars match the theme
     return theme

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import time
 import uuid
 from collections import deque
@@ -118,6 +119,9 @@ class DownloadTask:
     thumbnail: str = ""  # media: thumbnail URL, so it can be saved later from the context menu
     checksum: str = ""  # 'sha256:<hex>' expected digest; verified before the .part is renamed
     checksum_result: str = ""  # '' | 'ok' | 'mismatch' (last verification)
+    description: str = ""  # free text typed by the user (Add dialog / Properties)
+    queue: str = ""  # name of the queue it belongs to; '' = the main download queue
+    media_subs: str = ""  # media: subtitle languages to save beside the video ('en', 'en,de', 'all')
 
     # Runtime-only fields (not persisted)
     speed: float = field(default=0.0, compare=False)
@@ -125,6 +129,9 @@ class DownloadTask:
     peers: int = field(default=0, compare=False)
     seeds: int = field(default=0, compare=False)
     note: str = field(default="", compare=False)  # short live status ("fetching metadata", "seeding", ...)
+    # Started in the background while the 'Download file info' dialog is still open: not in the
+    # list, not saved, until the user confirms (adopt) or cancels (discard).
+    pending: bool = field(default=False, compare=False)
 
     # ---- derived ----
     @property
@@ -154,7 +161,7 @@ class DownloadTask:
         return max(0.0, (self.size - self.downloaded) / self.speed)
 
     # ---- persistence ----
-    RUNTIME_FIELDS = ("speed", "upload_speed", "peers", "seeds", "note")
+    RUNTIME_FIELDS = ("speed", "upload_speed", "peers", "seeds", "note", "pending")
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -180,6 +187,50 @@ class DownloadTask:
 
 class DownloadError(Exception):
     pass
+
+
+_PERMANENT = re.compile(r"\b(40[0-7]|409|41\d|42[0-8]|43\d|45\d)\b")
+_TRANSIENT = re.compile(
+    r"timeout|timed out|connect|connection|reset|disconnected|payload|ended before|temporar|getaddrinfo|"
+    r"network|unreachable|\b(408|429|5\d\d)\b|"
+    # Video sites throttle anonymous requests with these now and then (Facebook, YouTube); a later
+    # attempt usually works. A video that is really private fails again after the last retry.
+    r"no video found|page needs to be reloaded|rate.?limit",
+    re.IGNORECASE,
+)
+
+
+def is_transient_error(error: str | None) -> bool:
+    """Worth trying again later by itself? Network hiccups and server-side errors are; a missing
+    file, a refused login, a bad checksum or a full disk are not."""
+    if not error:
+        return False
+    low = error.lower()
+    if any(word in low for word in ("checksum", "free space", "permission", "errno 13", "errno 28", "unsupported")):
+        return False
+    if _PERMANENT.search(error):
+        return False
+    return _TRANSIENT.search(error) is not None
+
+
+def free_space_error(dest_dir: Path, needed: int) -> str | None:
+    """A message when `needed` bytes will not fit on the drive that holds dest_dir, else None."""
+    import shutil
+
+    probe = dest_dir
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        free = shutil.disk_usage(probe).free
+    except OSError:
+        return None
+    if free >= needed:
+        return None
+
+    def gb(n: int) -> str:
+        return f"{n / 1024**3:.1f} GB" if n >= 1024**3 else f"{n / 1024**2:.0f} MB"
+
+    return f"not enough free space on {probe.anchor or probe}: the file needs {gb(needed)}, {gb(free)} is free"
 
 
 class DuplicateError(Exception):
@@ -319,6 +370,10 @@ class TaskRunner:
 
         # Fresh start.
         task.segments = []
+        if task.size:
+            problem = free_space_error(Path(task.dest_dir), task.size)
+            if problem:
+                raise DownloadError(problem)  # before a huge empty .part is created and fails half way
         with open(part, "wb") as f:
             if task.size:
                 f.truncate(task.size)

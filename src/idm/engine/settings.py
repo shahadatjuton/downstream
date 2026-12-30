@@ -66,6 +66,31 @@ DEFAULT_TRACKERS: list[str] = [
 TORRENT_FOLDER = "Torrents"
 
 
+MAIN_QUEUE = ""  # tasks whose `queue` is '' (or names a queue that no longer exists)
+
+
+@dataclass
+class QueueSpec:
+    """One download queue: when it may run and how many of its files download at once. The
+    attribute names match the scheduler fields of Settings, so engine/schedule.py takes either."""
+
+    name: str = MAIN_QUEUE
+    schedule_enabled: bool = False
+    schedule_start: str = "23:00"
+    schedule_stop: str = "07:00"
+    schedule_days: list[int] = field(default_factory=lambda: [0, 1, 2, 3, 4, 5, 6])
+    concurrent: int = 1
+    sync_hours: int = 0  # > 0: check its finished files this often and fetch changed ones again
+
+    @classmethod
+    def from_dict(cls, d: dict) -> QueueSpec:
+        known = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
+        spec = cls(**known)
+        spec.name = str(spec.name).strip()
+        spec.concurrent = max(1, min(20, int(spec.concurrent)))
+        return spec
+
+
 @dataclass
 class Settings:
     download_dir: str = field(default_factory=default_download_dir)
@@ -84,6 +109,38 @@ class Settings:
     ytdlp_auto_update: bool = True  # fetch the newest yt-dlp release into app data at startup
     browser_integration: bool = True  # listen for the browser extension
     show_complete_dialog: bool = True  # IDM-style popup when a download finishes
+    show_progress_dialog: bool = True  # IDM-style progress window when a download starts
+    auto_retry_count: int = 3  # failed downloads are tried again this many times by themselves (0 = never)
+    auto_retry_delay: float = 30.0  # seconds to wait before each automatic retry
+    browser_silent_add: bool = False  # files caught in the browser start at once, without the dialog
+    category_dirs: dict[str, str] = field(default_factory=dict)  # category -> remembered folder
+    recent_dirs: list[str] = field(default_factory=list)  # folders picked in the add dialog, newest first
+    on_complete_command: str = ""  # program run on every finished file, e.g. a virus scan; {file} = its path
+    subtitle_langs: str = "en"  # last subtitle languages asked for with a video
+    embed_metadata: bool = True  # write title, uploader and date into videos (needs ffmpeg)
+    embed_thumbnail: bool = False  # embed the thumbnail as cover art (needs ffmpeg)
+    auto_extract: bool = False  # unpack finished zip/tar/7z/rar archives into a folder beside them
+    auto_extract_delete: bool = False  # ...and delete the archive once that worked
+    # per-site rules: [{"host": "example.com", "connections": 4, "speed_kb": 500, "user_agent": ""}]
+    site_rules: list[dict] = field(default_factory=list)
+    api_enabled: bool = False  # local remote-control API on 127.0.0.1 (see engine/api.py)
+    api_port: int = 6850
+    api_token: str = ""  # required with every API request
+    language: str = "en"  # interface language (en | bn | auto); not offered in Settings
+    # download limits ('fair access'): at most quota_mb megabytes in any quota_hours hours
+    quota_enabled: bool = False
+    quota_mb: int = 2000
+    quota_hours: int = 4
+    proxy_https: str = ""  # a different HTTP proxy for https:// links ('' = use `proxy`)
+    prefetch_while_asking: bool = True  # start downloading while the 'Download file info' dialog is open
+    # event -> '' (silent) | 'default' (a Windows sound) | path of a .wav file
+    sounds: dict[str, str] = field(default_factory=dict)
+    dialup_entry: str = ""  # Windows dial-up / VPN connection to open when a download starts
+    dialup_hangup: bool = False  # ...and to close again when everything has finished
+    # saved site-grabber set-ups: [{"name", "url", "deep", "kind", "filter"}]
+    grabber_projects: list[dict] = field(default_factory=list)
+    sound_on_complete: bool = False  # play the Windows notification sound when a download finishes
+    speed_limiter_kb: int = 512  # the rate the "Speed limiter" switch turns on (speed_limit_bytes is the live value)
     auto_resume: bool = True  # continue downloads that were interrupted by a crash/shutdown
     history_limit: int = 500  # finished downloads kept in the list (oldest dropped first); 0 = all
     theme: str = "auto"  # auto | light | dark
@@ -106,6 +163,29 @@ class Settings:
     schedule_start: str = "23:00"  # HH:MM, local time
     schedule_stop: str = "07:00"  # HH:MM; <= start means the window runs past midnight
     schedule_days: list[int] = field(default_factory=lambda: [0, 1, 2, 3, 4, 5, 6])  # Monday = 0
+    # --- extra queues beside the main one, each a QueueSpec as a dict (the four fields above and
+    # max_concurrent_downloads are the main queue's)
+    queues: list[dict] = field(default_factory=list)
+
+    def queue_names(self) -> list[str]:
+        return [str(q.get("name", "")).strip() for q in self.queues if str(q.get("name", "")).strip()]
+
+    def queue_of(self, name: str) -> str:
+        """The queue a task really belongs to: its own if that still exists, else the main one."""
+        return name if name and name in self.queue_names() else MAIN_QUEUE
+
+    def queue_spec(self, name: str = MAIN_QUEUE) -> QueueSpec:
+        for q in self.queues:
+            if name and str(q.get("name", "")).strip() == name:
+                return QueueSpec.from_dict(q)
+        return QueueSpec(
+            name=MAIN_QUEUE,
+            schedule_enabled=self.schedule_enabled,
+            schedule_start=self.schedule_start,
+            schedule_stop=self.schedule_stop,
+            schedule_days=list(self.schedule_days),
+            concurrent=max(1, self.max_concurrent_downloads),
+        )
 
     @classmethod
     def path(cls) -> Path:
@@ -124,9 +204,10 @@ class Settings:
         self.path().write_text(json.dumps(asdict(self), indent=2), "utf-8")
 
     def category_for(self, filename: str) -> str | None:
-        ext = Path(filename).suffix.lower().lstrip(".")
-        if not ext:
+        dot = filename.rfind(".")  # called for every row on every refresh: no pathlib here
+        if dot <= 0 or dot == len(filename) - 1:
             return None
+        ext = filename[dot + 1 :].lower()
         for name, exts in self.categories.items():
             if ext in exts:
                 return name
@@ -138,8 +219,52 @@ class Settings:
         if self.use_categories:
             cat = self.category_for(filename)
             if cat:
-                return str(Path(self.download_dir) / cat)
+                # "Remember this folder for Video files" wins over the default sub-folder.
+                return self.category_dirs.get(cat) or str(Path(self.download_dir) / cat)
         return self.download_dir
+
+    def is_socks_proxy(self) -> bool:
+        return self.proxy.strip().lower().startswith(("socks5://", "socks5h://", "socks4://", "socks4a://"))
+
+    def proxy_for(self, url: str) -> str | None:
+        """The HTTP proxy to name in a request for `url`. A SOCKS proxy is not named per request:
+        it is built into the connection pool (see DownloadManager._make_session)."""
+        if self.is_socks_proxy():
+            return None
+        if url.lower().startswith("https://") and self.proxy_https.strip():
+            return self.proxy_https.strip()
+        return self.proxy.strip() or None
+
+    def sound_for(self, event: str) -> str:
+        """'' | 'default' | a .wav path for 'complete', 'error' or 'all_done'."""
+        value = self.sounds.get(event, "")
+        if not value and event == "complete" and self.sound_on_complete and "complete" not in self.sounds:
+            return "default"  # the single switch of earlier versions
+        return value
+
+    def site_rule(self, url: str) -> dict | None:
+        """The per-site rule for this address: an exact host match, or a rule for a parent
+        domain ('example.com' also covers 'cdn.example.com'). The most specific rule wins."""
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+        if not host:
+            return None
+        best: dict | None = None
+        for rule in self.site_rules:
+            name = str(rule.get("host", "")).strip().lower().lstrip(".")
+            if name and (host == name or host.endswith("." + name)):
+                if best is None or len(name) > len(str(best.get("host", ""))):
+                    best = rule
+        return best
+
+    def remember_dir(self, folder: str) -> None:
+        """Keep the eight most recently used save folders, newest first."""
+        folder = folder.strip()
+        if not folder:
+            return
+        same = str(Path(folder)).lower()
+        self.recent_dirs = [folder, *[d for d in self.recent_dirs if str(Path(d)).lower() != same]][:8]
 
     def torrent_dest_dir(self, override: str | None = None) -> str:
         if override:

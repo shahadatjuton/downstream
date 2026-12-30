@@ -10,9 +10,10 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPaintEvent, QPalette,
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QWidget
 
 from ..engine import DownloadTask, Status
+from .i18n import tr
 from .icons import icon
 from .theme import Theme
-from .util import fmt_bytes, fmt_eta, fmt_speed, fmt_time
+from .util import fmt_bytes, fmt_eta, fmt_speed, fmt_time, friendly_error
 
 
 def paint_segment_map(p: QPainter, rect: QRectF, task: DownloadTask, theme: Theme, radius: float = 3.0) -> None:
@@ -350,14 +351,15 @@ class DetailsPane(QFrame):
         else:
             self.segments_label.setText(f"{len(t.segments)} segments" if t.segments else "")
         if t.error:
-            self.error.setText(f"Error: {t.error}")
+            self.error.setText(friendly_error(t.error))
+            self.error.setToolTip(t.error)
             self.error.show()
         else:
             self.error.hide()
         running = t.status in (Status.DOWNLOADING, Status.QUEUED)
-        self.btn_toggle.setText("Pause" if running else ("Retry" if t.status == Status.ERROR else "Resume"))
+        self.btn_toggle.setText(tr("Pause" if running else ("Retry" if t.status == Status.ERROR else "Resume")))
         self.btn_toggle.setIcon(icon("pause" if running else "play", self.theme.text, 16))
         self.btn_toggle.setVisible(t.status != Status.COMPLETED)
-        self.btn_open.setText("Open" if t.status == Status.COMPLETED and t.kind != "torrent" else "Open folder")
+        self.btn_open.setText(tr("Open" if t.status == Status.COMPLETED and t.kind != "torrent" else "Open folder"))
         self.btn_folder.setVisible(t.status == Status.COMPLETED)
         self.segments.update()

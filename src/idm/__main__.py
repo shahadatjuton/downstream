@@ -18,6 +18,11 @@ from .gui.util import fmt_bytes, fmt_eta, fmt_speed
 
 
 def _cli_download(urls: list[str], args: argparse.Namespace) -> int:
+    # A Windows console often uses a legacy code page; titles in other scripts (Bengali, emoji)
+    # must not crash the download, so characters it cannot show are replaced.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     settings = Settings.load()
     if args.dir:
         settings.download_dir = args.dir
@@ -73,6 +78,34 @@ def _cli_download(urls: list[str], args: argparse.Namespace) -> int:
     return exit_code
 
 
+def translate_idm_switches(argv: list[str]) -> list[str]:
+    """Accept Internet Download Manager's command line, so scripts and tools written for
+    'IDMan.exe /d URL /p folder /f name' keep working:
+
+        /d URL   the link to download          /p PATH  folder to save in
+        /f NAME  file name to save as          /n /q /h /a /s  accepted and ignored
+
+    Anything else passes through untouched."""
+    takes_value = {"/d": None, "/p": "--dir", "/f": "--output"}
+    ignored = {"/n", "/q", "/h", "/a", "/s"}
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        low = arg.lower()
+        if low in takes_value and i + 1 < len(argv):
+            flag = takes_value[low]
+            if flag:
+                out.append(flag)
+            out.append(argv[i + 1])
+            i += 2
+            continue
+        if low not in ignored:
+            out.append(arg)
+        i += 1
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="idm-clone", description="Segmented download manager")
     parser.add_argument(
@@ -85,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--minimized", action="store_true", help="start hidden in the tray (used by 'start with Windows')"
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(translate_idm_switches(list(sys.argv[1:] if argv is None else argv)))
 
     # A windowed (PyInstaller) build has no console: a URL argument means "open the GUI with it".
     headless_ok = sys.stdout is not None and not getattr(sys, "frozen", False)

@@ -84,6 +84,11 @@ Root: HKCU; Subkey: "Software\Classes\.torrent"; ValueType: string; ValueData: "
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
+[UninstallRun]
+; The app stays in the tray after its window closes; stop it and any browser host first.
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM ""{#AppExe}"""; Flags: runhidden; RunOnceId: "StopApp"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM idm-host.exe"; Flags: runhidden; RunOnceId: "StopHost"
+
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\host"
 Type: filesandordirs; Name: "{app}\extension"
@@ -167,8 +172,9 @@ begin
   begin
     Dir := ExpandConstant('{userappdata}\idm-clone');
     if DirExists(Dir) then
-      if MsgBox('Also delete your IDM Clone settings and download history?' + #13#10 + Dir,
-                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      // Suppressible: a silent uninstall (in-app updater, scripts) answers No and keeps the data.
+      if SuppressibleMsgBox('Also delete your IDM Clone settings and download history?' + #13#10 + Dir,
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
         DelTree(Dir, True, True, True);
   end;
 end;

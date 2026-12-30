@@ -249,7 +249,87 @@ def _warning(p: QPainter, r: QRectF) -> None:
     p.drawEllipse(_sub(r, 0.46, 0.7, 0.08, 0.08))
 
 
+def _stop(p: QPainter, r: QRectF) -> None:
+    _fill(p)
+    p.drawRoundedRect(_sub(r, 0.16, 0.16, 0.68, 0.68), 2, 2)
+
+
+def _stop_all(p: QPainter, r: QRectF) -> None:
+    p.drawRoundedRect(_sub(r, 0.06, 0.06, 0.56, 0.56), 2, 2)
+    _fill(p)
+    p.drawRoundedRect(_sub(r, 0.38, 0.38, 0.56, 0.56), 2, 2)
+
+
+def _queue_lines(p: QPainter, r: QRectF) -> None:
+    for y in (0.2, 0.5, 0.8):
+        _line(p, r, 0.04, y, 0.4, y)
+
+
+def _queue_start(p: QPainter, r: QRectF) -> None:
+    _queue_lines(p, r)
+    _fill(p)
+    p.drawPolygon(QPolygonF([_pt(r, 0.56, 0.2), _pt(r, 0.98, 0.5), _pt(r, 0.56, 0.8)]))
+
+
+def _queue_stop(p: QPainter, r: QRectF) -> None:
+    _queue_lines(p, r)
+    _fill(p)
+    p.drawRoundedRect(_sub(r, 0.56, 0.27, 0.42, 0.46), 1, 1)
+
+
+def _trash_done(p: QPainter, r: QRectF) -> None:
+    _line(p, r, 0.12, 0.25, 0.88, 0.25)
+    _line(p, r, 0.38, 0.12, 0.62, 0.12)
+    path = QPainterPath()
+    path.moveTo(_pt(r, 0.2, 0.25))
+    path.lineTo(_pt(r, 0.25, 0.9))
+    path.lineTo(_pt(r, 0.75, 0.9))
+    path.lineTo(_pt(r, 0.8, 0.25))
+    p.drawPath(path)
+    tick = QPainterPath()
+    tick.moveTo(_pt(r, 0.35, 0.56))
+    tick.lineTo(_pt(r, 0.46, 0.7))
+    tick.lineTo(_pt(r, 0.66, 0.44))
+    p.drawPath(tick)
+
+
+def _refresh(p: QPainter, r: QRectF) -> None:
+    box = _sub(r, 0.14, 0.14, 0.72, 0.72)
+    p.drawArc(box, 40 * 16, 280 * 16)
+    tip = _pt(r, 0.8, 0.28)
+    p.drawLine(tip, _pt(r, 0.8, 0.06))
+    p.drawLine(tip, _pt(r, 0.58, 0.28))
+
+
+def _info(p: QPainter, r: QRectF) -> None:
+    p.drawEllipse(_sub(r, 0.08, 0.08, 0.84, 0.84))
+    _line(p, r, 0.5, 0.46, 0.5, 0.72)
+    _fill(p)
+    p.drawEllipse(_sub(r, 0.45, 0.24, 0.1, 0.1))
+
+
+def _gauge(p: QPainter, r: QRectF) -> None:
+    p.drawArc(_sub(r, 0.08, 0.2, 0.84, 0.84), 0, 180 * 16)
+    _line(p, r, 0.5, 0.62, 0.72, 0.36)
+    _fill(p)
+    p.drawEllipse(_sub(r, 0.44, 0.56, 0.12, 0.12))
+
+
+def _search(p: QPainter, r: QRectF) -> None:
+    p.drawEllipse(_sub(r, 0.1, 0.1, 0.56, 0.56))
+    _line(p, r, 0.6, 0.6, 0.9, 0.9)
+
+
 SHAPES: dict[str, Drawer] = {
+    "stop": _stop,
+    "stop-all": _stop_all,
+    "queue-start": _queue_start,
+    "queue-stop": _queue_stop,
+    "trash-done": _trash_done,
+    "refresh": _refresh,
+    "info": _info,
+    "gauge": _gauge,
+    "search": _search,
     "plus": _plus,
     "download": _download,
     "play": _play,
@@ -314,3 +394,70 @@ def _icon_cached(name: str, rgba: int, size: int) -> QIcon:
 
 def icon(name: str, color: QColor, size: int = 24) -> QIcon:
     return _icon_cached(name, color.rgba(), size)
+
+
+# ------------------------------------------------------------ toolbar badges
+def badge_pixmap(name: str, color: QColor, size: int = 32) -> QPixmap:
+    """A filled, rounded tile in `color` with the glyph in white: the colourful toolbar buttons."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(color)
+    p.drawRoundedRect(QRectF(0, 0, size, size), size * 0.26, size * 0.26)
+    inset = size * 0.25
+    glyph = QRectF(inset, inset, size - 2 * inset, size - 2 * inset)
+    white = QColor(255, 255, 255, color.alpha())
+    p.setPen(QPen(white, size * 0.062, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    SHAPES.get(name, _file)(p, glyph)
+    p.end()
+    return pm
+
+
+@lru_cache(maxsize=128)
+def _badge_cached(name: str, rgba: int, size: int) -> QIcon:
+    color = QColor.fromRgba(rgba)
+    grey = QColor(140, 146, 156, 110)
+    result = QIcon()
+    for s in (size, size * 2):
+        result.addPixmap(badge_pixmap(name, color, s), QIcon.Mode.Normal)
+        result.addPixmap(badge_pixmap(name, grey, s), QIcon.Mode.Disabled)
+    return result
+
+
+def badge_icon(name: str, color: QColor, size: int = 32) -> QIcon:
+    return _badge_cached(name, color.rgba(), size)
+
+
+# -------------------------------------------------------- real file-type icons
+_FILE_ICONS: dict[str, QIcon | None] = {}
+
+
+def file_type_icon(filename: str) -> QIcon | None:
+    """The icon Windows shows for this kind of file (looked up by extension, so the file need not
+    exist yet). None when the platform has nothing better than a blank page: callers fall back to
+    the drawn category icons."""
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if not ext or len(ext) > 8:
+        return None
+    if ext not in _FILE_ICONS:
+        found: QIcon | None = None
+        try:
+            from PySide6.QtCore import QFileInfo
+            from PySide6.QtGui import QGuiApplication
+            from PySide6.QtWidgets import QFileIconProvider
+
+            if QGuiApplication.platformName() == "windows":
+                provider = QFileIconProvider()
+                candidate = provider.icon(QFileInfo(f"file.{ext}"))
+                # Types no program is registered for get Windows' blank page, which says nothing
+                # (and nearly vanishes on a white row): the drawn category icon is better there.
+                blank = provider.icon(QFileInfo("file.idmclone-unknown-type")).pixmap(20, 20).toImage()
+                if not candidate.isNull() and candidate.pixmap(20, 20).toImage() != blank:
+                    found = candidate
+        except Exception:  # noqa: BLE001 - an icon is never worth a crash
+            found = None
+        _FILE_ICONS[ext] = found
+    return _FILE_ICONS[ext]

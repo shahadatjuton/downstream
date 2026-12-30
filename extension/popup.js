@@ -61,6 +61,11 @@ async function refreshList(tab) {
   $("magnets").checked = settings.magnets;
   $("overlay").onchange = (e) => chrome.storage.local.set({ overlay: e.target.checked });
   $("magnets").onchange = (e) => chrome.storage.local.set({ magnets: e.target.checked });
+  const rules = await chrome.storage.local.get({ captureTypes: "", excludeSites: "" });
+  for (const key of ["captureTypes", "excludeSites"]) {
+    $(key).value = rules[key];
+    $(key).onchange = (e) => chrome.storage.local.set({ [key]: e.target.value.trim() });
+  }
   $("intercept").onchange = (e) => chrome.storage.local.set({ intercept: e.target.checked });
   $("sniff").onchange = (e) => chrome.storage.local.set({ sniff: e.target.checked });
 

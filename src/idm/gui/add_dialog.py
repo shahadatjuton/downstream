@@ -12,6 +12,7 @@ Handles every kind of input the app accepts:
 from __future__ import annotations
 
 import concurrent.futures
+from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
@@ -36,12 +38,13 @@ from PySide6.QtWidgets import (
 )
 
 from ..engine import DownloadManager, DownloadTask, MediaInfo, MegaFile, ProbeResult, looks_like_torrent_file
-from ..engine.media import looks_like_media_page, thumbnail_ext
+from ..engine.media import PlaylistInfo, looks_like_media_page, looks_like_playlist, thumbnail_ext
 from ..engine.settings import TORRENT_FOLDER
 from ..engine.torrent import magnet_name
+from .i18n import tr
 from .icons import CATEGORY_ICONS, icon
 from .theme import Theme
-from .util import fmt_bytes, fmt_eta, link_kind
+from .util import fmt_bytes, fmt_eta, friendly_error, link_kind
 
 
 class _FutureBridge(QObject):
@@ -84,6 +87,9 @@ class AddDownloadDialog(QDialog):
         self.media_info: MediaInfo | None = None
         self.torrent_desc: dict | None = None  # name/size/files of a .torrent, or {"magnet": True}
         self.mega_files: list[MegaFile] | None = None
+        self.playlist: PlaylistInfo | None = None  # the link is (part of) a playlist with several videos
+        self.chosen_playlist: PlaylistInfo | None = None  # set when the user asks for the whole playlist
+        self._prefetch: concurrent.futures.Future | None = None  # the file is already coming in
         self.source_kind = ""  # "" | "file" | "media" | "magnet" | "torrent" | "mega"
         self.needs_auth = False  # the server answered 401; show the login row
         self.duplicate_of: DownloadTask | None = None  # an existing task with the same link (user may still proceed)
@@ -101,12 +107,14 @@ class AddDownloadDialog(QDialog):
         self._torrent_bridge.finished.connect(self._on_torrent_done)
         self._mega_bridge = _FutureBridge(self)
         self._mega_bridge.finished.connect(self._on_mega_done)
+        self._playlist_bridge = _FutureBridge(self)
+        self._playlist_bridge.finished.connect(self._on_playlist_done)
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(450)
         self._debounce.timeout.connect(self._probe)
 
-        self.setWindowTitle("Add download")
+        self.setWindowTitle("Download file info")
         self.setMinimumWidth(680)
 
         # --- URL row (single) and batch editor (many)
@@ -179,10 +187,26 @@ class AddDownloadDialog(QDialog):
         self.ffmpeg_btn.setToolTip("Downloads ffmpeg into the app folder, then reopens this link with all qualities")
         self.ffmpeg_btn.clicked.connect(self._request_ffmpeg)
         self.ffmpeg_btn.hide()
+        self.playlist_btn = QPushButton("Whole playlist…")
+        self.playlist_btn.setAutoDefault(False)
+        self.playlist_btn.setToolTip("Choose videos from the playlist and download them at one quality")
+        self.playlist_btn.clicked.connect(self._request_playlist)
+        self.playlist_btn.hide()
         card_lay.addWidget(self.card_icon, 0, Qt.AlignmentFlag.AlignTop)
         card_lay.addWidget(self.thumb, 0, Qt.AlignmentFlag.AlignTop)
         card_lay.addLayout(texts, 1)
-        card_lay.addWidget(self.ffmpeg_btn, 0, Qt.AlignmentFlag.AlignTop)
+        side = QVBoxLayout()
+        side.setSpacing(6)
+        side.addWidget(self.ffmpeg_btn)
+        side.addWidget(self.playlist_btn)
+        self.zip_btn = QPushButton("Preview contents…")
+        self.zip_btn.setAutoDefault(False)
+        self.zip_btn.setToolTip("List the files inside this zip without downloading it")
+        self.zip_btn.clicked.connect(self._preview_zip)
+        self.zip_btn.hide()
+        side.addWidget(self.zip_btn)
+        side.addStretch(1)
+        card_lay.addLayout(side)
         self._set_card_icon("file", theme.muted)
 
         # --- Options
@@ -206,6 +230,37 @@ class AddDownloadDialog(QDialog):
         folder_row.setSpacing(6)
         folder_row.addWidget(self.folder_edit, 1)
         folder_row.addWidget(browse)
+        self.recent_btn = QPushButton("Recent")
+        self.recent_btn.setAutoDefault(False)
+        self.recent_btn.setToolTip("Folders you saved to lately")
+        recent_menu = QMenu(self.recent_btn)
+        for folder in manager.settings.recent_dirs:
+            recent_menu.addAction(folder, partial(self._use_folder, folder))
+        self.recent_btn.setMenu(recent_menu)
+        self.recent_btn.setVisible(bool(manager.settings.recent_dirs))
+        folder_row.addWidget(self.recent_btn)
+        self.folder_edit.textChanged.connect(lambda _t: self._sync_remember())
+
+        self.remember_dir = QCheckBox("Remember this folder")
+        self.remember_dir.hide()
+
+        self.subs_check = QCheckBox("Download subtitles")
+        self.subs_edit = QLineEdit(manager.settings.subtitle_langs)
+        self.subs_edit.setFixedWidth(120)
+        self.subs_edit.setToolTip("Language codes separated by commas (en, de, es) or 'all'")
+        self.subs_edit.setAccessibleName("Subtitle languages")
+        self.subs_edit.setEnabled(False)
+        self.subs_check.toggled.connect(self.subs_edit.setEnabled)
+        self.subs_row = QWidget()
+        s_lay = QHBoxLayout(self.subs_row)
+        s_lay.setContentsMargins(0, 0, 0, 0)
+        s_lay.addWidget(self.subs_check)
+        s_lay.addWidget(self.subs_edit)
+        subs_hint = QLabel("saved beside the video as .srt")
+        subs_hint.setObjectName("muted")
+        s_lay.addWidget(subs_hint)
+        s_lay.addStretch(1)
+        self.subs_row.hide()
 
         self.use_category = QCheckBox("Sort into a category sub-folder automatically")
         self.use_category.setChecked(manager.settings.use_categories)
@@ -258,9 +313,30 @@ class AddDownloadDialog(QDialog):
         self.form.addRow(self.quality_label, self.quality_row)
         self.name_label = QLabel("Save as")
         self.form.addRow(self.name_label, self.name_edit)
+        self.category_box = QComboBox()
+        self.category_box.setMinimumWidth(220)
+        self.category_box.setAccessibleName("Category")
+        self.category_box.setToolTip("Where the file belongs. Choosing one saves it in that category's folder.")
+        self._fill_categories()
+        self.category_box.activated.connect(self._category_chosen)
+        new_category = QPushButton("New…")
+        new_category.setAutoDefault(False)
+        new_category.setToolTip("Create a category for this kind of file")
+        new_category.clicked.connect(self._ask_new_category)
+        self.category_row = QWidget()
+        cat_lay = QHBoxLayout(self.category_row)
+        cat_lay.setContentsMargins(0, 0, 0, 0)
+        cat_lay.setSpacing(6)
+        cat_lay.addWidget(self.category_box)
+        cat_lay.addWidget(new_category)
+        cat_lay.addStretch(1)
+        self.category_label = QLabel("Category")
+        self.form.addRow(self.category_label, self.category_row)
         self.form.addRow("Folder", folder_row)
         self.form.addRow("", self.use_category)
+        self.form.addRow("", self.remember_dir)
         self.form.addRow("", self.save_thumb)
+        self.form.addRow("", self.subs_row)
         self.conn_label = QLabel("Connections")
         self.form.addRow(self.conn_label, self.conn_row)
         self.checksum_edit = QLineEdit()
@@ -272,14 +348,19 @@ class AddDownloadDialog(QDialog):
         self.checksum_edit.textChanged.connect(self._on_checksum_edited)
         self.checksum_label = QLabel("Checksum")
         self.form.addRow(self.checksum_label, self.checksum_edit)
+        self.desc_edit = QLineEdit()
+        self.desc_edit.setPlaceholderText("Optional note shown in the Description column")
+        self.desc_edit.setAccessibleName("Description")
+        self.form.addRow("Description", self.desc_edit)
         self._show_rows()
 
         # --- Buttons
         buttons = QDialogButtonBox()
+        self.later_btn = buttons.addButton("Download later", QDialogButtonBox.ButtonRole.ActionRole)
+        self.later_btn.setToolTip("Add to the queue without starting; 'Start Queue' on the toolbar runs it")
         self.start_btn = buttons.addButton("Start download", QDialogButtonBox.ButtonRole.AcceptRole)
         self.start_btn.setDefault(True)
         self.start_btn.setObjectName("primary")
-        self.later_btn = buttons.addButton("Add paused", QDialogButtonBox.ButtonRole.ActionRole)
         buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -331,24 +412,158 @@ class AddDownloadDialog(QDialog):
         self.save_thumb.setVisible(
             media and bool(self.media_info and self.media_info.thumbnail) and not (fmt and fmt.thumbnail)
         )
+        self.subs_row.setVisible(media and not self.batch_mode and not (fmt and (fmt.thumbnail or fmt.audio_only)))
+        self._sync_remember()
+
+    # ---------------------------------------------------------- categories
+    def _fill_categories(self, select: str = "") -> None:
+        self.category_box.blockSignals(True)
+        self.category_box.clear()
+        self.category_box.addItem("Automatic (by file type)", "")
+        for name in self.manager.settings.categories:
+            self.category_box.addItem(name, name)
+        self.category_box.setCurrentIndex(max(0, self.category_box.findData(select)) if select else 0)
+        self.category_box.blockSignals(False)
+
+    def category_folder(self, category: str) -> str:
+        settings = self.manager.settings
+        return settings.category_dirs.get(category) or str(Path(settings.download_dir) / category)
+
+    def _category_chosen(self, index: int) -> None:
+        category = self.category_box.itemData(index)
+        if category:
+            self._use_folder(self.category_folder(category))  # this file goes there, whatever its extension
+        else:
+            self.folder_edit.setText(self.manager.settings.download_dir)
+            self.use_category.setChecked(self.manager.settings.use_categories)
+
+    def _ask_new_category(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+
+        name, ok = QInputDialog.getText(self, "New category", "Name of the category:")
+        if not ok or not name.strip():
+            return
+        current = Path(self.name_edit.text().strip()).suffix.lstrip(".").lower()
+        exts, ok = QInputDialog.getText(
+            self, "New category", "File extensions that belong to it, separated by spaces:", text=current
+        )
+        if ok:
+            self.add_category(name, exts)
+
+    def add_category(self, name: str, extensions: str) -> bool:
+        """Create a category (or add extensions to an existing one) and choose it for this download."""
+        from dataclasses import replace
+
+        name = name.strip()
+        if not name:
+            return False
+        settings = self.manager.settings
+        new_exts = [e.strip().lower().lstrip(".") for e in extensions.replace(",", " ").split() if e.strip()]
+        merged = list(dict.fromkeys([*settings.categories.get(name, []), *new_exts]))
+        # An extension belongs to one category: the new one takes it over.
+        categories = {
+            cat: [e for e in exts if cat == name or e not in new_exts] for cat, exts in settings.categories.items()
+        }
+        categories[name] = merged
+        self.manager.update_settings(replace(settings, categories=categories)).result(5)
+        self._fill_categories(select=name)
+        self._category_chosen(self.category_box.currentIndex())
+        return True
+
+    # ------------------------------------------------------- background start
+    def _start_prefetch(self, url: str, result: ProbeResult) -> None:
+        """IDM starts the download behind the 'Download file info' dialog; so does this."""
+        settings = self.manager.settings
+        if (
+            not settings.prefetch_while_asking
+            or self.needs_auth
+            or self.duplicate_of is not None
+            or not result.size
+            or not result.resumable
+            or not result.final_url.lower().startswith(("http://", "https://"))
+        ):
+            return
+        self._prefetch = self.manager.prefetch(url, result, self.headers or None, self.referrer)
+
+    def _discard_prefetch(self) -> None:
+        fut, self._prefetch = self._prefetch, None
+        if fut is None:
+            return
+        manager = self.manager
+
+        def drop(f: concurrent.futures.Future) -> None:
+            if not f.cancelled() and f.exception() is None:
+                manager.discard_prefetch(f.result().id)
+
+        fut.add_done_callback(drop)
+
+    def done(self, result: int) -> None:
+        if result != QDialog.DialogCode.Accepted:
+            self._discard_prefetch()  # Cancel: what was fetched in the meantime is thrown away
+        super().done(result)
+
+    # ------------------------------------------------------------- folders
+    def _category(self) -> str:
+        """The category the file being added belongs to ('' when unknown or not applicable)."""
+        if self.batch_mode or self.source_kind in ("magnet", "torrent", ""):
+            return ""
+        name = self.name_edit.text().strip() or (self.probe_result.filename if self.probe_result else "")
+        return self.manager.settings.category_for(name) or ""
+
+    def _category_text(self, cat: str) -> str:
+        remembered = self.manager.settings.category_dirs.get(cat)
+        if remembered:
+            return f"Save in the folder remembered for {cat} files ({remembered})"
+        return f"Sort into the '{cat}' sub-folder automatically"
+
+    def _custom_folder(self) -> str:
+        """The folder typed or browsed, when it is not simply the default download folder."""
+        folder = self.folder_edit.text().strip()
+        if not folder or Path(folder) == Path(self.manager.settings.download_dir):
+            return ""
+        return folder
+
+    def _sync_remember(self) -> None:
+        cat = self._category()
+        show = bool(cat and self._custom_folder())
+        self.remember_dir.setVisible(show)
+        if show:
+            self.remember_dir.setText(f"Remember this folder for {cat} files")
+        else:
+            self.remember_dir.setChecked(False)
+
+    def _use_folder(self, folder: str) -> None:
+        self.folder_edit.setText(folder)
+        self.use_category.setChecked(False)
 
     def _set_card_icon(self, name: str, color) -> None:
         self.card_icon.setPixmap(icon(name, color, 36).pixmap(36, 36))
         self.card_icon.show()
         self.thumb.hide()
 
+    def _show_error_detail(self, error: str | None) -> None:
+        """Plain-language reason under the card title; the raw message stays in the tooltip."""
+        self.card_sub.setText(friendly_error(error) or "Unknown error.")
+        self.card_sub.setToolTip(error or "")
+
     def _set_ready(self, ready: bool) -> None:
+        if ready:
+            self.card_sub.setToolTip("")
         self.start_btn.setEnabled(ready)
         self.later_btn.setEnabled(ready)
 
     def _reset_detection(self) -> None:
         self.duplicate_of = None
-        self.start_btn.setText("Start all" if self.batch_mode else "Start download")
+        self.start_btn.setText(tr("Start all" if self.batch_mode else "Start download"))
         self.needs_auth = bool(self._auth_url) and self.url() == self._auth_url
         self.probe_result = None
         self.media_info = None
         self.torrent_desc = None
         self.mega_files = None
+        self.playlist = None
+        self.playlist_btn.hide()
+        self.zip_btn.hide()
+        self._discard_prefetch()
         self.source_kind = ""
         self.ffmpeg_btn.hide()
         self.use_category.setText("Sort into a category sub-folder automatically")
@@ -383,9 +598,9 @@ class AddDownloadDialog(QDialog):
         self.torrent_btn.setVisible(not on)
         self.batch_label.setVisible(on)
         self.batch_edit.setVisible(on)
-        self.setWindowTitle("Add many downloads" if on else "Add download")
-        self.start_btn.setText("Start all" if on else "Start download")
-        self.later_btn.setText("Add all paused" if on else "Add paused")
+        self.setWindowTitle(tr("Add many downloads" if on else "Download file info"))
+        self.start_btn.setText(tr("Start all" if on else "Start download"))
+        self.later_btn.setText(tr("Download all later" if on else "Download later"))
         self._reset_detection()
         if on:
             if self.url_edit.text().strip() and not self.batch_edit.toPlainText().strip():
@@ -420,7 +635,7 @@ class AddDownloadDialog(QDialog):
         self._reset_detection()
         kind = link_kind(url)
         if not kind:
-            self.card_title.setText("Enter a link to check it")
+            self.card_title.setText(tr("Enter a link to check it"))
             self.card_sub.setText(
                 "Direct file links, video pages (YouTube, Facebook, Instagram, TikTok, …), magnet links, "
                 ".torrent files and MEGA links."
@@ -429,7 +644,7 @@ class AddDownloadDialog(QDialog):
             self._set_ready(False)
             return
         self._seq += 1
-        self.card_title.setText("Checking link…")
+        self.card_title.setText(tr("Checking link…"))
         self.card_sub.setText(url)
         self._set_card_icon("clock", self.theme.muted)
         self._set_ready(False)
@@ -489,8 +704,8 @@ class AddDownloadDialog(QDialog):
             if looks_like_media_page(url, "") and self.kind_hint != "file":
                 self._start_media_analysis(url)
                 return
-            self.card_title.setText("Could not reach this link")
-            self.card_sub.setText(error or "unknown error")
+            self.card_title.setText(tr("Could not reach this link"))
+            self._show_error_detail(error)
             self._set_card_icon("warning", self.theme.danger)
             self._set_ready(False)
             return
@@ -517,7 +732,7 @@ class AddDownloadDialog(QDialog):
                 else f"already in your list ({self.duplicate_of.status.value})"
             )
             notes.append(f"⚠ {state}")
-            self.start_btn.setText("Download anyway")
+            self.start_btn.setText(tr("Download anyway"))
         else:
             target = Path(self.manager.settings.resolve_dest_dir(result.filename, self.dest_dir())) / result.filename
             if target.exists():
@@ -527,10 +742,16 @@ class AddDownloadDialog(QDialog):
         self._set_card_icon(CATEGORY_ICONS.get(cat or "", "file"), self.theme.accent)
         if not self.name_edit.text():
             self.name_edit.setText(result.filename)
+        can_preview = result.filename.lower().endswith(".zip") and result.resumable and bool(result.size)
+        self.zip_btn.setVisible(can_preview and result.final_url.lower().startswith("http"))
+        rule = self.manager.settings.site_rule(result.final_url) or self.manager.settings.site_rule(url)
+        if rule and rule.get("connections"):
+            self.conn_spin.setValue(max(1, min(32, int(rule["connections"]))))  # Settings › Sites
         if cat:
-            self.use_category.setText(f"Sort into the '{cat}' sub-folder automatically")
+            self.use_category.setText(self._category_text(cat))
         self._show_rows()
         self._set_ready(True)
+        self._start_prefetch(url, result)
 
     # ------------------------------------------------------------ torrents
     def _show_magnet(self, url: str) -> None:
@@ -556,7 +777,7 @@ class AddDownloadDialog(QDialog):
             return
         if error or desc is None:
             self.card_title.setText("Could not read this torrent")
-            self.card_sub.setText(error or "unknown error")
+            self._show_error_detail(error)
             self._set_card_icon("warning", self.theme.danger)
             self._set_ready(False)
             return
@@ -590,7 +811,7 @@ class AddDownloadDialog(QDialog):
             return
         if error or not files:
             self.card_title.setText("Could not open this MEGA link")
-            self.card_sub.setText(error or "unknown error")
+            self._show_error_detail(error)
             self._set_card_icon("warning", self.theme.danger)
             self._set_ready(False)
             return
@@ -605,7 +826,7 @@ class AddDownloadDialog(QDialog):
                 self.name_edit.setText(f.name)
             cat = self.manager.settings.category_for(f.name)
             if cat:
-                self.use_category.setText(f"Sort into the '{cat}' sub-folder automatically")
+                self.use_category.setText(self._category_text(cat))
         else:
             self.card_title.setText(f"{len(files)} files from a MEGA folder")
             self.card_sub.setText(f"MEGA folder  ·  {fmt_bytes(total)} in total  ·  sub-folders are kept")
@@ -625,13 +846,34 @@ class AddDownloadDialog(QDialog):
         self.card_sub.setText("Analysing with yt-dlp. This can take a few seconds.")
         self._set_card_icon("video", self.theme.muted)
         self._media_bridge.attach(self._seq, self.manager.extract_media(url, self.headers or None))
+        if looks_like_playlist(url):
+            self._playlist_bridge.attach(self._seq, self.manager.extract_playlist(url, self.headers or None))
+
+    def _on_playlist_done(self, seq: int, playlist: PlaylistInfo | None, error: str | None) -> None:
+        if seq != self._seq or self.batch_mode or error or playlist is None or len(playlist.entries) < 2:
+            return
+        self.playlist = playlist
+        self.playlist_btn.setText(f"Whole playlist: {len(playlist.entries)} videos…")
+        self.playlist_btn.show()
+
+    def _preview_zip(self) -> None:
+        from .zip_dialog import ZipPreviewDialog
+
+        pr = self.probe_result
+        if pr is None or not pr.size:
+            return
+        ZipPreviewDialog(self.manager, pr.final_url, pr.size, pr.filename, self.headers or None, self).exec()
+
+    def _request_playlist(self) -> None:
+        self.chosen_playlist = self.playlist
+        self.reject()
 
     def _on_media_done(self, seq: int, info: MediaInfo | None, error: str | None) -> None:
         if seq != self._seq or self.batch_mode:
             return
         if error or info is None:
             self.card_title.setText("No downloadable video found on this page")
-            self.card_sub.setText(error or "unknown error")
+            self._show_error_detail(error)
             self._set_card_icon("warning", self.theme.danger)
             self._set_ready(False)
             return
@@ -644,7 +886,12 @@ class AddDownloadDialog(QDialog):
             bits.append(fmt_eta(info.duration))
         if not self.manager.ffmpeg:
             video_choices = [f for f in info.formats if not f.audio_only and not f.thumbnail]
-            bits.append("no ffmpeg: only audio available" if not video_choices else "without ffmpeg: up to 360p only")
+            if "youtube" in info.extractor.lower():
+                bits.append("YouTube needs ffmpeg: click Install ffmpeg")
+            elif self.manager.ffmpeg_blocked:
+                bits.append("ffmpeg is blocked by Windows: single-file qualities only")
+            else:
+                bits.append("no ffmpeg: only audio available" if not video_choices else "without ffmpeg: up to 360p only")
             self.ffmpeg_btn.show()
         self.card_sub.setText("  ·  ".join(bits))
         self.quality.blockSignals(True)
@@ -654,7 +901,7 @@ class AddDownloadDialog(QDialog):
         self.quality.blockSignals(False)
         self.quality.setCurrentIndex(self._preferred_index(info))
         self._on_quality_changed(self.quality.currentIndex())
-        self.use_category.setText("Sort into the 'Video' sub-folder automatically")
+        self.use_category.setText(self._category_text("Video"))
         if info.thumbnail:
             self._thumb_bridge.attach(seq, self.manager.fetch_bytes(info.thumbnail))
         self._show_rows()
@@ -693,11 +940,11 @@ class AddDownloadDialog(QDialog):
         base = Path(name).stem if name else self.media_info.filename_base
         self.name_edit.setText(f"{base}.{f.ext}")
         if f.thumbnail:
-            self.use_category.setText("Sort into the 'Images' sub-folder automatically")
+            self.use_category.setText(self._category_text("Images"))
         elif f.audio_only:
-            self.use_category.setText("Sort into the 'Music' sub-folder automatically")
+            self.use_category.setText(self._category_text("Music"))
         else:
-            self.use_category.setText("Sort into the 'Video' sub-folder automatically")
+            self.use_category.setText(self._category_text("Video"))
         self._show_rows()
 
     def _request_ffmpeg(self) -> None:
@@ -754,9 +1001,57 @@ class AddDownloadDialog(QDialog):
     def selected_format(self):
         return self.quality.currentData()
 
+    def description(self) -> str:
+        return self.desc_edit.text().strip()
+
+    def subtitles(self) -> str:
+        """Languages to save with the video, '' for none."""
+        if not self.subs_check.isChecked() or self.subs_row.isHidden():
+            return ""
+        return self.subs_edit.text().strip()
+
+    def _remember_choices(self) -> None:
+        """Keep what the user picked for next time: the folder (recent list, per category) and
+        the subtitle languages."""
+        from dataclasses import replace
+
+        settings = self.manager.settings
+        changes: dict = {}
+        folder = self._custom_folder()
+        if folder and not self.use_category.isChecked():
+            before = list(settings.recent_dirs)
+            settings.remember_dir(folder)
+            if settings.recent_dirs != before:
+                changes["recent_dirs"] = list(settings.recent_dirs)
+            cat = self._category()
+            if cat and self.remember_dir.isChecked() and settings.category_dirs.get(cat) != folder:
+                changes["category_dirs"] = {**settings.category_dirs, cat: folder}
+        if self.subtitles() and self.subtitles() != settings.subtitle_langs:
+            changes["subtitle_langs"] = self.subtitles()
+        if changes:
+            self.manager.update_settings(replace(self.manager.settings, **changes))
+
     def submit(self) -> list[concurrent.futures.Future]:
         """Hand the configured download(s) to the manager. Returns a Future per download added
         (a Future[DownloadTask], or Future[list[DownloadTask]] for a MEGA folder)."""
+        self._remember_choices()
+        futures = self._submit()
+        note = self.description()
+        if note:
+            mgr = self.manager
+
+            def describe(f: concurrent.futures.Future) -> None:
+                if f.cancelled() or f.exception() is not None:
+                    return
+                added = f.result()
+                for task in added if isinstance(added, list) else [added]:
+                    mgr.set_task_description(task.id, note)
+
+            for fut in futures:
+                fut.add_done_callback(describe)
+        return futures
+
+    def _submit(self) -> list[concurrent.futures.Future]:
         mgr = self.manager
         if self.batch_mode:
             return [
@@ -808,6 +1103,7 @@ class AddDownloadDialog(QDialog):
                     client=fmt.client if fmt else "",
                     postprocess=fmt.postprocess if fmt else "",
                     thumbnail=info.thumbnail or "",
+                    subtitles=self.subtitles(),
                 )
             ]
             if self.save_thumb.isVisibleTo(self) and self.save_thumb.isChecked() and info.thumbnail:
@@ -823,6 +1119,22 @@ class AddDownloadDialog(QDialog):
                     )
                 )
             return futures
+        pending, self._prefetch = self._prefetch, None
+        if pending is not None and not self.needs_auth:
+            try:
+                early = pending.result(5)
+                return [
+                    mgr.adopt_prefetch(
+                        early.id,
+                        dest_dir=self.dest_dir(),
+                        filename=self.filename(),
+                        connections=self.connections(),
+                        start=self.start_now,
+                        checksum=self.checksum(),
+                    )
+                ]
+            except Exception:  # noqa: BLE001 - the background start did not work out: add it the ordinary way
+                pass
         return [
             mgr.add(
                 self.url(),

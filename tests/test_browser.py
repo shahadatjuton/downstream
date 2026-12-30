@@ -276,6 +276,7 @@ def test_install_ffmpeg_from_zip_extracts_binaries(tmp_path, monkeypatch):
     from idm.engine import media as media_mod
 
     monkeypatch.setattr(media_mod, "managed_ffmpeg_dir", lambda: tmp_path / "ffmpeg")
+    monkeypatch.setattr(media_mod, "ffmpeg_runs", lambda _path: True)  # the fake exe below cannot really start
     zip_path = tmp_path / "ffmpeg.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
         zf.writestr("ffmpeg-master-latest-win64-gpl/bin/ffmpeg.exe", b"MZ fake ffmpeg")
